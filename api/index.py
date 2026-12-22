@@ -1,6 +1,7 @@
 import os
 import csv
 import io
+from contextlib import contextmanager
 from datetime import datetime
 from functools import wraps
 from flask import (
@@ -25,8 +26,17 @@ CAT_DEPENSES = [
     "Autre",
 ]
 
+@contextmanager
 def get_conn():
-    return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+    conn = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def init_db():
     if not DATABASE_URL:
@@ -56,7 +66,6 @@ def init_db():
                 ('taux_service', 21.10)
                 ON CONFLICT (key) DO NOTHING;
             """)
-        conn.commit()
 
 def login_required(f):
     @wraps(f)
@@ -369,7 +378,6 @@ def add_op():
                     request.form.get("notes", "").strip(),
                 ),
             )
-        conn.commit()
     return redirect(url_for("index"))
 
 @app.route("/delete/<int:op_id>", methods=["POST"])
@@ -378,7 +386,6 @@ def delete_op(op_id):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM operations WHERE id = %s", (op_id,))
-        conn.commit()
     return redirect(url_for("index"))
 
 @app.route("/settings", methods=["POST"])
@@ -390,15 +397,32 @@ def update_settings():
         with conn.cursor() as cur:
             cur.execute("UPDATE settings SET value = %s WHERE key = 'taux_vente'", (tv,))
             cur.execute("UPDATE settings SET value = %s WHERE key = 'taux_service'", (ts,))
-        conn.commit()
     return redirect(url_for("index"))
 
 @app.route("/export")
 @login_required
 def export_csv():
+    year = request.args.get("year", "all")
+    month = request.args.get("month", "all")
+
+    q = "SELECT date, type, category, description, amount, notes FROM operations WHERE 1=1"
+    params = []
+    suffix = ""
+    if year != "all" and year.isdigit():
+        year_int = int(year)
+        q += " AND EXTRACT(YEAR FROM date) = %s"
+        params.append(year_int)
+        suffix += f"_{year_int}"
+    if month != "all" and month.isdigit():
+        month_int = int(month)
+        q += " AND EXTRACT(MONTH FROM date) = %s"
+        params.append(month_int)
+        suffix += f"_{month_int:02d}"
+    q += " ORDER BY date DESC, id DESC"
+
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT date, type, category, description, amount, notes FROM operations ORDER BY date DESC")
+            cur.execute(q, params)
             rows = cur.fetchall()
     output = io.StringIO()
     output.write("\ufeff")
@@ -406,8 +430,9 @@ def export_csv():
     writer.writerow(["Date", "Type", "Catégorie", "Description", "Montant (€)", "Notes"])
     for r in rows:
         writer.writerow([r["date"], r["type"], r["category"], r["description"], str(r["amount"]).replace(".", ","), r["notes"]])
+    filename = f"micro_entreprise{suffix}.csv"
     return Response(
         output.getvalue(),
         mimetype="text/csv; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=micro_entreprise.csv"},
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
